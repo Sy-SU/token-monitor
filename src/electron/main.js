@@ -3021,6 +3021,7 @@ async function stopEmbeddedHub() {
   if (!embeddedHub) return;
   const handle = embeddedHub;
   embeddedHub = null;
+  try { handle.hub.flushSync?.(); } catch (_) {}
   try { await handle.hub.stop(); } catch (_) {}
   sendHubPush({ type: 'stopped', info: getHubInfo() });
 }

@@ -56,7 +56,7 @@ function ingest({ summary, options, stale }) {
 }
 
 hub.onStats((stats, reason) => parentPort.postMessage({ stats, reason }));
-parentPort.on('message', async ({ id, method, args }) => {
+parentPort.on('message', async ({ id, method, args, done }) => {
   try {
     let result;
     if (method === 'start') {
@@ -64,11 +64,19 @@ parentPort.on('message', async ({ id, method, args }) => {
       result = hub.server.address().port;
     } else if (method === 'ingest') {
       ingest(args[0]);
+    } else if (method === 'flush') {
+      hub.flush();
+      result = true;
     } else {
       result = await hub[method](...args);
     }
-    parentPort.postMessage({ id, result });
+    if (id) parentPort.postMessage({ id, result });
   } catch (error) {
-    parentPort.postMessage({ id, error: { message: error.message, code: error.code, current: error.current } });
+    if (id) parentPort.postMessage({ id, error: { message: error.message, code: error.code, current: error.current } });
+  } finally {
+    if (done) {
+      Atomics.store(new Int32Array(done), 0, 1);
+      Atomics.notify(new Int32Array(done), 0);
+    }
   }
 });

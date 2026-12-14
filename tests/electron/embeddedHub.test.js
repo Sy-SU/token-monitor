@@ -5,7 +5,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { createHub } = require('../../src/electron/embeddedHub');
+const { DatabaseSync } = require('node:sqlite');
+const {
+  createHub,
+  DEFAULT_EMBEDDED_HUB_PERSIST_INTERVAL_MS,
+  resolveEmbeddedHubPersistIntervalMs
+} = require('../../src/electron/embeddedHub');
 
 function host(context) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-embedded-hub-'));
@@ -15,8 +20,8 @@ function host(context) {
     await Promise.allSettled(hubs.map(hub => hub.stop()));
     fs.rmSync(dir, { recursive: true });
   });
-  function open() {
-    const hub = createHub({ port: 0, deployment: 'app', dataFile, syncSessionTitles: true });
+  function open(extra = {}) {
+    const hub = createHub({ port: 0, deployment: 'app', dataFile, syncSessionTitles: true, ...extra });
     hubs.push(hub);
     return hub;
   }
@@ -71,4 +76,58 @@ test('embedded worker reports corrupt legacy data instead of starting a blank ho
   fs.writeFileSync(dataFile, '{');
   await assert.rejects(open().start(), /JSON/);
   assert.equal(fs.readFileSync(dataFile, 'utf8'), '{');
+});
+
+test('resolveEmbeddedHubPersistIntervalMs defaults to 30s and respects valid overrides', () => {
+  assert.equal(DEFAULT_EMBEDDED_HUB_PERSIST_INTERVAL_MS, 30_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, undefined), 30_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, ''), 30_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, '   '), 30_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, '0'), 0);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, '60000'), 60_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(0, '60000'), 0);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(15_000, '60000'), 15_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, '-1'), 30_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, 'abc'), 30_000);
+  assert.equal(resolveEmbeddedHubPersistIntervalMs(undefined, '2147483648'), 30_000);
+});
+
+test('embedded worker batches ingest and fixed-range commits and flushes synchronously on flushSync', async context => {
+  const { open, dataFile } = host(context);
+  const sqliteFile = path.join(path.dirname(dataFile), 'hub-devices.sqlite');
+  const hub = open({ persistIntervalMs: 60_000 });
+  await hub.start();
+
+  const readRevision = () => {
+    const db = new DatabaseSync(sqliteFile, { readOnly: true });
+    try { return db.prepare('SELECT revision FROM hub_metadata').get().revision; }
+    finally { db.close(); }
+  };
+
+  const initialRevision = readRevision();
+  const window = { start: '2026-11-19', end: '2026-11-25' };
+  const period = { totalTokens: 42, sessions: { 'codex:s1': { client: 'codex', sessionId: 's1', totalTokens: 42 } } };
+  const summary = {
+    deviceId: 'local', updatedAt: '2026-11-25T02:00:00.000Z',
+    periodWindows: { today: { key: window.end, endsAt: '2026-11-26T00:00:00.000Z' }, timeZone: 'UTC' },
+    today: period, month: period, allTime: period,
+    nativeRanges: { last7: period }, nativeRangeWindows: { last7: window }
+  };
+
+  await hub.ingest({ summary, options: { syncSessionTitles: false } });
+  // Live state updates immediately, while SQLite persistence stays batched.
+  assert.equal((await hub.getDevices())[0].periods.today.totalTokens, 42);
+  const revision = (await hub.getStats()).fixedRangeRevisions.local;
+  assert.ok(revision);
+  assert.equal(readRevision(), initialRevision);
+
+  // Bounded synchronous flush commits both ingest + fixed-range updates in a single SQLite revision.
+  assert.equal(hub.flushSync(), true);
+  assert.equal(readRevision(), initialRevision + 1);
+
+  await hub.stop();
+  const reopened = open({ persistIntervalMs: 60_000 });
+  await reopened.start();
+  assert.equal((await reopened.getDevices())[0].periods.today.totalTokens, 42);
+  assert.equal((await reopened.readFixedRange('local', 'last7', window, revision)).totalTokens, 42);
 });

@@ -849,6 +849,12 @@ function createHub({
     });
   }
 
+  function flush() {
+    if (!persistPending) return;
+    if (sqlite && !database) return;
+    persist();
+  }
+
   function stop() {
     if (stopPromise) return stopPromise;
     stopping = true;
@@ -887,7 +893,7 @@ function createHub({
   }
 
   return {
-    start, stop, server, getStats, getHistory, getDevices, ingest, deleteDevice, onStats, bindHost,
+    start, stop, flush, server, getStats, getHistory, getDevices, ingest, deleteDevice, onStats, bindHost,
     getSubscriptions, setSubscriptions, getSyncContent, getSyncSettings, setSyncSettings, setSyncTitlePolicy,
     acceptProjectPage,
     getProjectPages,
